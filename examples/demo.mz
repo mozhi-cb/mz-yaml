@@ -1,0 +1,30 @@
+import mz_yaml
+let y = mz_yaml
+
+let src = "service:\n  name: mozhi\n  port: 8080\n  tags:\n    - web\n    - api\n  debug: false"
+let r = y.parse(src)
+if not r.ok {
+    echo("parse failed: " + r.error)
+} else {
+    echo("service name : " + r.value.service.name)
+    echo("port         : " + string(r.value.service.port))
+    echo("tags         : " + join(r.value.service.tags, ", "))
+    echo("debug        : " + string(r.value.service.debug))
+    let d = y.dump(r.value)
+    if d.ok {
+        echo("--- dumped YAML ---")
+        echo(d.value)
+        let back = y.parse(d.value)
+        if back.ok {
+            if string(back.value) == string(r.value) {
+                echo("round trip: OK")
+            } else {
+                echo("round trip: MISMATCH")
+            }
+        } else {
+            echo("reparse failed: " + back.error)
+        }
+    } else {
+        echo("dump failed: " + d.error)
+    }
+}

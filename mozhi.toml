@@ -1,0 +1,11 @@
+[package]
+name = "mz_yaml"
+version = "1.0.0"
+description = "Pure-Mozhi YAML subset parser and emitter (block maps, block sequences, scalars)"
+authors = ["mozhi-cb"]
+license = "MIT"
+main = "src/main.mz"
+entry = "src/main.mz"
+type = "library"
+
+[dependencies]

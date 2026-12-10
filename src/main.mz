@@ -1,0 +1,577 @@
+# mz_yaml — pure-Mozhi YAML subset parser and emitter.
+#
+# Supported subset (documented honestly in the README):
+#   - block mappings with 2-space indentation
+#   - block sequences ("- ") of scalars or of mappings
+#   - quoted scalars: double-quoted (with \n \t \r \" \\ \0 escapes) and
+#     single-quoted (with '' escape)
+#   - plain scalars: null / ~ / true / false / integers / decimals / strings
+#   - flow-empty containers: "{}" and "[]"
+#   - comments on their own line, blank lines, CRLF line endings
+#
+# Explicitly rejected with clear errors: flow collections inside values,
+# anchors/aliases, block scalars (| >), multi-document streams, tabs,
+# inline comments, nested sequences, over-indented continuation lines.
+
+pub fn parse(text) {
+    if typeof(text) != "string" {
+        return { ok: false, error: "parse: expected a YAML text string, got " + typeof(text) }
+    }
+    if len(text) == 0 {
+        return { ok: false, error: "parse: empty document" }
+    }
+    let norm = text.replace("\r\n", "\n").replace("\r", "\n")
+    if norm.contains("\t") {
+        return { ok: false, error: "parse: tab characters are not allowed in YAML" }
+    }
+
+    # ---- line preparation -------------------------------------------------
+    let raw = norm.split("\n")
+    let lines = []
+    let nums = []
+    let li = 0
+    while li < len(raw) {
+        let line = raw[li]
+        let trimmed = line.trim()
+        if len(trimmed) == 0 or trimmed.starts_with("#") {
+            li = li + 1
+        } else {
+            if trimmed == "---" or trimmed == "..." {
+                return { ok: false, error: "parse: multi-document streams are not supported" }
+            }
+            let ind = 0
+            while ind < len(line) {
+                let ch = slice(line, ind, ind + 1)
+                if ch == " " {
+                    ind = ind + 1
+                } else {
+                    break
+                }
+            }
+            lines.push(slice(line, ind, len(line)))
+            nums.push(ind)
+            li = li + 1
+        }
+    }
+    if len(lines) == 0 {
+        return { ok: false, error: "parse: empty document (only whitespace or comments)" }
+    }
+
+    # ---- scalar helpers ---------------------------------------------------
+    let parse_quoted = fn(q, ln) {
+        let n = len(q)
+        if n < 2 {
+            return { ok: false, error: "parse: line " + string(ln) + ": unterminated quoted scalar" }
+        }
+        let qc = slice(q, 0, 1)
+        if slice(q, n - 1, n) != qc {
+            return { ok: false, error: "parse: line " + string(ln) + ": unterminated quoted scalar (missing closing " + qc + ")" }
+        }
+        let body = slice(q, 1, n - 1)
+        let out = ""
+        let j = 0
+        let bn = len(body)
+        while j < bn {
+            let c = slice(body, j, j + 1)
+            if qc == "\"" and c == "\\" {
+                if j + 1 >= bn {
+                    return { ok: false, error: "parse: line " + string(ln) + ": dangling escape in quoted string" }
+                }
+                let e = slice(body, j + 1, j + 2)
+                if e == "n" {
+                    out = out + "\n"
+                } else if e == "t" {
+                    out = out + "\t"
+                } else if e == "r" {
+                    out = out + "\r"
+                } else if e == "\"" {
+                    out = out + "\""
+                } else if e == "\\" {
+                    out = out + "\\"
+                } else if e == "0" {
+                    out = out + "\0"
+                } else {
+                    return { ok: false, error: "parse: line " + string(ln) + ": unsupported escape '\\" + e + "'" }
+                }
+                j = j + 2
+            } else if qc == "\"" and c == "\"" {
+                return { ok: false, error: "parse: line " + string(ln) + ": unexpected '\"' inside quoted string" }
+            } else if qc == "'" and c == "'" {
+                if j + 1 < bn and slice(body, j + 1, j + 2) == "'" {
+                    out = out + "'"
+                    j = j + 2
+                } else {
+                    return { ok: false, error: "parse: line " + string(ln) + ": unexpected \"'\" inside quoted string" }
+                }
+            } else {
+                out = out + c
+                j = j + 1
+            }
+        }
+        return { ok: true, value: out }
+    }
+    let parse_plain = fn(s, ln) {
+        if len(s) == 0 {
+            return { ok: true, value: null }
+        }
+        if s.contains(" #") or slice(s, 0, 1) == "#" {
+            return { ok: false, error: "parse: line " + string(ln) + ": inline comments are not supported" }
+        }
+        if s.contains(": ") {
+            return { ok: false, error: "parse: line " + string(ln) + ": unexpected ':' inside scalar" }
+        }
+        if s == "null" or s == "~" {
+            return { ok: true, value: null }
+        }
+        if s == "true" or s == "false" {
+            return { ok: true, value: s == "true" }
+        }
+        let body = s
+        let neg = false
+        if slice(body, 0, 1) == "-" {
+            neg = true
+            body = slice(body, 1, len(body))
+        }
+        let digits = true
+        let dot = false
+        let k = 0
+        while k < len(body) {
+            let c = slice(body, k, k + 1)
+            if c >= "0" and c <= "9" {
+                k = k + 1
+            } else if c == "." and dot == false {
+                dot = true
+                k = k + 1
+            } else {
+                digits = false
+                break
+            }
+        }
+        if digits and len(body) > 0 {
+            if dot {
+                let f = float(s)
+                return { ok: true, value: f }
+            }
+            if neg {
+                return { ok: true, value: 0 - int(body) }
+            }
+            return { ok: true, value: int(body) }
+        }
+        return { ok: true, value: s }
+    }
+    let check_special_prefix = fn(s, ln) {
+        let c0 = slice(s, 0, 1)
+        if c0 == "[" or c0 == "{" {
+            return { ok: false, error: "parse: line " + string(ln) + ": flow collections are not supported" }
+        }
+        if c0 == "&" or c0 == "*" {
+            return { ok: false, error: "parse: line " + string(ln) + ": anchors and aliases are not supported" }
+        }
+        if c0 == "|" or c0 == ">" {
+            return { ok: false, error: "parse: line " + string(ln) + ": block scalars are not supported" }
+        }
+        return { ok: true, value: null }
+    }
+
+    # ---- block parsers ----------------------------------------------------
+    let parse_block = fn(lines, nums, i, indent, ln_of) {
+        let first = lines[i]
+        if slice(first, 0, 1) == "-" and (len(first) == 1 or slice(first, 1, 2) == " ") {
+            let arr = []
+            let cur = i
+            while cur < len(lines) and nums[cur] == indent {
+                let item = lines[cur]
+                if slice(item, 0, 1) != "-" or (len(item) > 1 and slice(item, 1, 2) != " " and len(item) != 1) {
+                    return { ok: false, error: "parse: line " + string(ln_of(cur)) + ": map entry inside a sequence is not supported" }
+                }
+                let rest = ""
+                if len(item) > 2 {
+                    rest = slice(item, 2, len(item))
+                }
+                if slice(rest, 0, 1) == "-" and (len(rest) == 1 or slice(rest, 1, 2) == " ") {
+                    return { ok: false, error: "parse: line " + string(ln_of(cur)) + ": nested sequences are not supported" }
+                }
+                if len(rest) == 0 {
+                    if cur + 1 < len(lines) and nums[cur + 1] > indent {
+                        let sub = parse_block(lines, nums, cur + 1, nums[cur + 1], ln_of)
+                        if sub.ok == false {
+                            return sub
+                        }
+                        arr.push(sub.value)
+                        cur = sub.next
+                        continue
+                    }
+                    arr.push(null)
+                    cur = cur + 1
+                    continue
+                }
+                let c0 = slice(rest, 0, 1)
+                if c0 == "[" or c0 == "{" {
+                    return { ok: false, error: "parse: line " + string(ln_of(cur)) + ": flow collections are not supported" }
+                }
+                if c0 == "&" or c0 == "*" {
+                    return { ok: false, error: "parse: line " + string(ln_of(cur)) + ": anchors and aliases are not supported" }
+                }
+                if c0 == "|" or c0 == ">" {
+                    return { ok: false, error: "parse: line " + string(ln_of(cur)) + ": block scalars are not supported" }
+                }
+                let is_map_item = rest.contains(": ") or slice(rest, len(rest) - 1, len(rest)) == ":"
+                if is_map_item == false {
+                    if slice(rest, 0, 1) == "\"" or slice(rest, 0, 1) == "'" {
+                        let qv = parse_quoted(rest, ln_of(cur))
+                        if qv.ok == false {
+                            return qv
+                        }
+                        arr.push(qv.value)
+                    } else {
+                        let sv = parse_plain(rest, ln_of(cur))
+                        if sv.ok == false {
+                            return sv
+                        }
+                        arr.push(sv.value)
+                    }
+                    if cur + 1 < len(lines) and nums[cur + 1] > indent {
+                        return { ok: false, error: "parse: line " + string(ln_of(cur + 1)) + ": over-indented continuation after a sequence scalar" }
+                    }
+                    cur = cur + 1
+                    continue
+                }
+                # sequence item whose first entry opens an inline mapping:
+                # build a virtual line list: the item content re-indented at
+                # indent+2 plus every following line indented >= indent+2
+                let sub_lines = []
+                let sub_nums = []
+                sub_lines.push(rest)
+                sub_nums.push(indent + 2)
+                cur = cur + 1
+                let over = false
+                while cur < len(lines) and nums[cur] >= indent + 2 {
+                    if slice(lines[cur], 0, 1) == "-" and nums[cur] == indent + 2 {
+                        over = true
+                        break
+                    }
+                    sub_lines.push(lines[cur])
+                    sub_nums.push(nums[cur])
+                    cur = cur + 1
+                }
+                if over {
+                    return { ok: false, error: "parse: line " + string(ln_of(cur)) + ": nested sequences are not supported" }
+                }
+                let sub = parse_block(sub_lines, sub_nums, 0, indent + 2, ln_of)
+                if sub.ok == false {
+                    return { ok: false, error: sub.error }
+                }
+                arr.push(sub.value)
+            }
+            if cur < len(lines) and nums[cur] == indent {
+                return { ok: false, error: "parse: line " + string(ln_of(cur)) + ": map entry inside a sequence is not supported" }
+            }
+            return { ok: true, value: arr, next: cur }
+        }
+        # mapping block
+        let doc = {}
+        let cur = i
+        while cur < len(lines) and nums[cur] == indent {
+            let line = lines[cur]
+            if slice(line, 0, 1) == "-" and (len(line) == 1 or slice(line, 1, 2) == " ") {
+                return { ok: false, error: "parse: line " + string(ln_of(cur)) + ": sequence item inside a mapping is not supported" }
+            }
+            # find key: first ": " or a trailing ":" at end of line
+            let key = ""
+            let vstart = -1
+            let sc = 0
+            while sc < len(line) {
+                if slice(line, sc, sc + 1) == ":" {
+                    if sc == len(line) - 1 {
+                        key = slice(line, 0, sc)
+                        vstart = sc + 1
+                        break
+                    }
+                    if slice(line, sc + 1, sc + 2) == " " {
+                        key = slice(line, 0, sc)
+                        vstart = sc + 2
+                        break
+                    }
+                }
+                sc = sc + 1
+            }
+            if vstart < 0 {
+                return { ok: false, error: "parse: line " + string(ln_of(cur)) + ": expected 'key: value' mapping entry" }
+            }
+            let rest = slice(line, vstart, len(line))
+            if len(rest) == 0 {
+                if cur + 1 < len(lines) and nums[cur + 1] > indent {
+                    let sub = parse_block(lines, nums, cur + 1, nums[cur + 1], ln_of)
+                    if sub.ok == false {
+                        return sub
+                    }
+                    doc[key] = sub.value
+                    cur = sub.next
+                    continue
+                }
+                doc[key] = null
+                cur = cur + 1
+                continue
+            }
+            if rest == "{}" {
+                doc[key] = {}
+                cur = cur + 1
+                continue
+            }
+            if rest == "[]" {
+                doc[key] = []
+                cur = cur + 1
+                continue
+            }
+            let sp = check_special_prefix(rest, ln_of(cur))
+            if sp.ok == false {
+                return sp
+            }
+            let c0 = slice(rest, 0, 1)
+            if c0 == "\"" or c0 == "'" {
+                let qv = parse_quoted(rest, ln_of(cur))
+                if qv.ok == false {
+                    return qv
+                }
+                doc[key] = qv.value
+            } else {
+                let sv = parse_plain(rest, ln_of(cur))
+                if sv.ok == false {
+                    return sv
+                }
+                doc[key] = sv.value
+            }
+            if cur + 1 < len(lines) and nums[cur + 1] > indent {
+                return { ok: false, error: "parse: line " + string(ln_of(cur + 1)) + ": over-indented continuation after a scalar value" }
+            }
+            cur = cur + 1
+        }
+        return { ok: true, value: doc, next: cur }
+    }
+
+    let ln_of = fn(ix) { return ix + 1 }
+    let top_indent = nums[0]
+    if slice(lines[0], 0, 2) == "{}" {
+        return { ok: true, value: {} }
+    }
+    if slice(lines[0], 0, 2) == "[]" {
+        return { ok: true, value: [] }
+    }
+    let res = parse_block(lines, nums, 0, top_indent, ln_of)
+    if res.ok == false {
+        return { ok: false, error: res.error }
+    }
+    return { ok: true, value: res.value }
+}
+
+pub fn dump(value) {
+    let tv = typeof(value)
+    if tv != "map" and tv != "array" {
+        return { ok: false, error: "dump: expected a map or array document, got " + tv }
+    }
+
+    let needs_quote = fn(s) {
+        if len(s) == 0 {
+            return true
+        }
+        if s == "true" or s == "false" or s == "null" or s == "~" {
+            return true
+        }
+        let c0 = slice(s, 0, 1)
+        if c0 == "-" or c0 == "?" or c0 == ":" or c0 == "," or c0 == "[" or c0 == "]" or c0 == "{" or c0 == "}" or c0 == "#" or c0 == "&" or c0 == "*" or c0 == "!" or c0 == "|" or c0 == ">" or c0 == "'" or c0 == "\"" or c0 == "%" or c0 == "@" or c0 == "`" or c0 == " " {
+            return true
+        }
+        if slice(s, len(s) - 1, len(s)) == " " or slice(s, len(s) - 1, len(s)) == ":" {
+            return true
+        }
+        if s.contains(": ") or s.contains(" #") {
+            return true
+        }
+        if s.contains("\n") or s.contains("\t") or s.contains("\r") or s.contains("\"") or s.contains("\\") {
+            return true
+        }
+        # number-like strings must be quoted to survive a round trip
+        let body = s
+        let neg = false
+        if slice(body, 0, 1) == "-" {
+            neg = true
+            body = slice(body, 1, len(body))
+        }
+        let digits = true
+        let dot = false
+        let k = 0
+        while k < len(body) {
+            let c = slice(body, k, k + 1)
+            if c >= "0" and c <= "9" {
+                k = k + 1
+            } else if c == "." and dot == false {
+                dot = true
+                k = k + 1
+            } else {
+                digits = false
+                break
+            }
+        }
+        if digits and len(body) > 0 {
+            return true
+        }
+        return false
+    }
+    let quote = fn(s) {
+        let out = "\""
+        let i = 0
+        while i < len(s) {
+            let c = slice(s, i, i + 1)
+            if c == "\"" {
+                out = out + "\\\""
+            } else if c == "\\" {
+                out = out + "\\\\"
+            } else if c == "\n" {
+                out = out + "\\n"
+            } else if c == "\t" {
+                out = out + "\\t"
+            } else if c == "\r" {
+                out = out + "\\r"
+            } else if c == "\0" {
+                out = out + "\\0"
+            } else {
+                out = out + c
+            }
+            i = i + 1
+        }
+        return out + "\""
+    }
+    let scalar_text = fn(v) {
+        let t = typeof(v)
+        if t == "null" {
+            return "null"
+        }
+        if t == "boolean" {
+            if v {
+                return "true"
+            }
+            return "false"
+        }
+        if t == "int" {
+            return string(v)
+        }
+        if t == "float" {
+            return string(v)
+        }
+        if needs_quote(v) {
+            return quote(v)
+        }
+        return v
+    }
+
+    let lines = []
+    let emit = fn(v, indent, under_key) {
+        let t = typeof(v)
+        let pad = ""
+        let pc = 0
+        while pc < indent {
+            pad = pad + " "
+            pc = pc + 1
+        }
+        if t == "map" {
+            if v.len() == 0 {
+                if under_key {
+                    lines.push(pad + "{}")
+                }
+                return { ok: true }
+            }
+            for k in v {
+                let item = v[k]
+                let it = typeof(item)
+                if it == "map" {
+                    if item.len() == 0 {
+                        lines.push(pad + k + ": {}")
+                    } else {
+                        lines.push(pad + k + ":")
+                        let sub = emit(item, indent + 2, true)
+                        if sub.ok == false {
+                            return sub
+                        }
+                    }
+                } else if it == "array" {
+                    if len(item) == 0 {
+                        lines.push(pad + k + ": []")
+                    } else {
+                        lines.push(pad + k + ":")
+                        let sub = emit(item, indent + 2, true)
+                        if sub.ok == false {
+                            return sub
+                        }
+                    }
+                } else {
+                    lines.push(pad + k + ": " + scalar_text(item))
+                }
+            }
+            return { ok: true }
+        }
+        if t == "array" {
+            if len(v) == 0 {
+                if under_key {
+                    lines.push(pad + "[]")
+                }
+                return { ok: true }
+            }
+            let i = 0
+            while i < len(v) {
+                let item = v[i]
+                let it = typeof(item)
+                if it == "array" {
+                    return { ok: false, error: "dump: nested arrays are not supported" }
+                }
+                if it == "map" {
+                    if item.len() == 0 {
+                        lines.push(pad + "- {}")
+                    } else {
+                        let first = true
+                        for k in item {
+                            let iv = item[k]
+                            let ivt = typeof(iv)
+                            if ivt == "map" and iv.len() == 0 {
+                                if first {
+                                    lines.push(pad + "- " + k + ": {}")
+                                    first = false
+                                } else {
+                                    lines.push(pad + "  " + k + ": {}")
+                                }
+                            } else if ivt == "array" {
+                                return { ok: false, error: "dump: nested arrays are not supported" }
+                            } else if ivt == "map" {
+                                return { ok: false, error: "dump: nested arrays are not supported" }
+                            } else {
+                                if first {
+                                    lines.push(pad + "- " + k + ": " + scalar_text(iv))
+                                    first = false
+                                } else {
+                                    lines.push(pad + "  " + k + ": " + scalar_text(iv))
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    lines.push(pad + "- " + scalar_text(item))
+                }
+                i = i + 1
+            }
+            return { ok: true }
+        }
+        return { ok: false, error: "dump: unsupported value type " + t }
+    }
+
+    let inner = typeof(value)
+    if inner == "map" and value.len() == 0 {
+        return { ok: true, value: "{}" }
+    }
+    if inner == "array" and len(value) == 0 {
+        return { ok: true, value: "[]" }
+    }
+    let res = emit(value, 0, false)
+    if res.ok == false {
+        return res
+    }
+    return { ok: true, value: join(lines, "\n") + "\n" }
+}

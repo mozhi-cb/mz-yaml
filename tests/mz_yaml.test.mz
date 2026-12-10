@@ -1,0 +1,130 @@
+import mz_yaml
+let y = mz_yaml
+
+# --- basic map with all scalar kinds ---
+let r = y.parse("name: Ada\nage: 36\nactive: true\nscore: 91.5\nnote: null\nnone: ~")
+assert(r.ok, "parse basic map ok")
+assert_eq(r.value.name, "Ada", "string value")
+assert_eq(r.value.age, 36, "int value")
+assert_eq(r.value.active, true, "bool true")
+assert_eq(r.value.score, 91.5, "float value")
+assert_null(r.value.note, "null value")
+assert_null(r.value.none, "tilde is null")
+
+# --- nested maps ---
+let r2 = y.parse("outer:\n  inner:\n    deep: 1\n  other: two")
+assert(r2.ok, "nested map ok")
+assert_eq(r2.value.outer.inner.deep, 1, "deep value")
+assert_eq(r2.value.outer.other, "two", "mid-level value")
+
+# --- nested map round trip ---
+let d2 = y.dump(r2.value)
+assert(d2.ok, "dump nested ok")
+let r2b = y.parse(d2.value)
+assert(r2b.ok, "reparse nested ok")
+assert_eq(string(r2b.value), string(r2.value), "nested round trip")
+
+# --- sequence of scalars under a key ---
+let r3 = y.parse("fruits:\n  - apple\n  - banana\n  - cherry")
+assert(r3.ok, "seq ok")
+assert_eq(r3.value.fruits.len(), 3, "seq length")
+assert_eq(r3.value.fruits[0], "apple", "seq item 0")
+assert_eq(r3.value.fruits[2], "cherry", "seq item 2")
+assert_eq(string(y.parse(y.dump(r3.value).value).value), string(r3.value), "seq round trip")
+
+# --- top-level sequence with ints ---
+let r4 = y.parse("- 1\n- 2\n- three")
+assert(r4.ok, "top-level seq ok")
+assert_eq(r4.value[0], 1, "seq int item")
+assert_eq(r4.value[1], 2, "seq int item 2")
+assert_eq(r4.value[2], "three", "seq string item")
+assert_eq(y.dump(r4.value).value, "- 1\n- 2\n- three\n", "top-level seq dump exact")
+
+# --- sequence of maps ---
+let r5 = y.parse("people:\n  - name: Ada\n    age: 36\n  - name: Bob\n    age: 24")
+assert(r5.ok, "seq of maps ok")
+assert_eq(r5.value.people.len(), 2, "two people")
+assert_eq(r5.value.people[0].name, "Ada", "person 0 name")
+assert_eq(r5.value.people[1].age, 24, "person 1 age")
+assert_eq(y.dump(r5.value).value, "people:\n  - name: Ada\n    age: 36\n  - name: Bob\n    age: 24\n", "seq of maps dump exact")
+
+# --- quoted scalars ---
+let r6 = y.parse("msg: \"line1\\nline2\"\nq: \"she said \\\"hi\\\"\"\ns: 'it''s'\nplain: 12:30")
+assert(r6.ok, "quoted scalars ok")
+assert_eq(r6.value.msg, "line1\nline2", "escaped newline")
+assert_eq(r6.value.q, "she said \"hi\"", "escaped double quote")
+assert_eq(r6.value.s, "it's", "single-quoted '' escape")
+assert_eq(r6.value.plain, "12:30", "colon without space stays a string")
+
+# --- quoted round trip ---
+let d6 = y.dump(r6.value)
+assert(d6.ok, "dump quoted ok")
+let r6b = y.parse(d6.value)
+assert(r6b.ok, "reparse quoted ok")
+assert_eq(r6b.value.msg, "line1\nline2", "quoted round trip newline")
+assert_eq(r6b.value.q, "she said \"hi\"", "quoted round trip quote")
+assert_eq(r6b.value.s, "it's", "quoted round trip apostrophe")
+
+# --- strings that look like YAML syntax are quoted on dump ---
+let tricky = {flag: "true", num: "123", mix: "a: b", empty: "", tilde: "~"}
+let d7 = y.dump(tricky)
+assert(d7.ok, "dump tricky ok")
+let r7 = y.parse(d7.value)
+assert(r7.ok, "reparse tricky ok")
+assert_eq(r7.value.flag, "true", "string 'true' stays a string")
+assert_eq(r7.value.num, "123", "string '123' stays a string")
+assert_eq(r7.value.mix, "a: b", "colon-space string round trip")
+assert_eq(r7.value.empty, "", "empty string round trip")
+assert_eq(r7.value.tilde, "~", "tilde string round trip")
+
+# --- empty containers ---
+assert_eq(y.parse("{}").value.len(), 0, "empty map document")
+assert_eq(y.parse("[]").value.len(), 0, "empty array document")
+assert_eq(y.dump({}).value, "{}", "dump empty map")
+assert_eq(y.dump([]).value, "[]", "dump empty array")
+let r8 = y.parse("a: {}\nb: []")
+assert(r8.ok, "empty container values ok")
+assert_eq(r8.value.a.len(), 0, "empty map value")
+assert_eq(r8.value.b.len(), 0, "empty array value")
+
+# --- comments, blank lines, CRLF ---
+let r9 = y.parse("# leading comment\n\na: 1\r\n\n# mid comment\nb: 2\n# tail comment")
+assert(r9.ok, "comments and CRLF ok")
+assert_eq(r9.value.a, 1, "value after comments")
+assert_eq(r9.value.b, 2, "second value")
+
+# --- key with no value: null or nested block ---
+let r10 = y.parse("a:\nb:\n  - 1\n  - 2")
+assert(r10.ok, "empty value + block seq ok")
+assert_null(r10.value.a, "key with nothing after it is null")
+assert_eq(r10.value.b.len(), 2, "nested block seq")
+
+# --- duplicate keys: last value wins ---
+let r11 = y.parse("a: 1\na: 2")
+assert(r11.ok, "duplicate keys accepted")
+assert_eq(r11.value.a, 2, "duplicate keys: last wins")
+
+# --- invalid inputs (clear errors, no aborts) ---
+assert(not y.parse(42).ok, "parse non-string rejected")
+assert(y.parse("").error.contains("empty"), "empty document error")
+assert(y.parse("a: 1\n\tb: 2").error.contains("tab"), "tab rejected")
+assert(y.parse("a: [1, 2]").error.contains("flow"), "flow sequence rejected")
+assert(y.parse("a: {x: 1}").error.contains("flow"), "flow mapping rejected")
+assert(y.parse("a: &anchor 1").error.contains("anchor"), "anchor rejected")
+assert(y.parse("a: |").error.contains("block"), "block scalar rejected")
+assert(y.parse("---\na: 1").error.contains("multi-document"), "multi-document rejected")
+assert(y.parse("a: 1\n  b: 2").error.contains("over-indented"), "over-indent rejected")
+assert(y.parse("a: \"unterminated").error.contains("quoted"), "unterminated quote rejected")
+assert(y.parse("a: 1 # inline").error.contains("comment"), "inline comment rejected")
+assert(y.parse("k: v\n- item").error.contains("sequence"), "seq item inside map rejected")
+assert(y.parse("- a\nb: 1").error.contains("sequence"), "map entry inside seq rejected")
+assert(y.parse("a:\n  - - b").error.contains("nested sequences"), "nested sequences rejected")
+assert(y.parse("a: b: c").error.contains("unexpected"), "colon inside scalar rejected")
+assert(not y.dump("hello").ok, "dump non-container rejected")
+assert(not y.dump({a: [[1]]}).ok, "dump nested array rejected")
+assert(y.dump({a: [[1]]}).error.contains("nested arrays"), "dump nested array message")
+assert(not y.dump(3).ok, "dump scalar rejected")
+assert(y.parse("a:\n  - x\nb").error.contains("expected"), "bare word inside mapping rejected")
+assert(y.parse("   \n  \n").error.contains("empty"), "whitespace-only document error")
+
+echo("mz_yaml: all tests passed")
